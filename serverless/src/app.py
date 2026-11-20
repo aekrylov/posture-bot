@@ -69,6 +69,7 @@ PERIOD = int(E.get("PERIOD", "3600"))
 GRACE = int(E.get("CATCHUP_GRACE", "120"))  # max lateness at which a slot still starts
 SCHEDULE_MARGIN = int(E.get("SCHEDULE_MARGIN", "90"))  # never create a schedule closer than this
 SEND_RATE = float(E.get("SEND_RATE", "25"))
+SEND_TIMEOUT = float(E.get("SEND_TIMEOUT", "60"))  # sendPhoto response wait; never retried after it expires
 LOOKAHEAD = int(E.get("LOOKAHEAD", "24"))
 GROUP = E.get("SCHEDULE_GROUP", "posture-bot")
 SCHEDULER_ROLE_ARN = E.get("SCHEDULER_ROLE_ARN", "")
@@ -330,7 +331,8 @@ def send_photo(bot: Bot, chat_id: int, caption: str | None = None) -> None:
     cap = caption if caption is not None else (s.get("caption") or None)
     if s.get("image_file_id"):
         try:
-            api(bot.token, "sendPhoto", {"chat_id": chat_id, "photo": s["image_file_id"], "caption": cap})
+            api(bot.token, "sendPhoto", {"chat_id": chat_id, "photo": s["image_file_id"], "caption": cap},
+                timeout=SEND_TIMEOUT)
             return
         except ApiError as e:
             if not e.bad_file:
@@ -339,23 +341,29 @@ def send_photo(bot: Bot, chat_id: int, caption: str | None = None) -> None:
     data, sha = default_photo()
     if s.get("default_sha") == sha and s.get("default_file_id"):
         try:
-            api(bot.token, "sendPhoto", {"chat_id": chat_id, "photo": s["default_file_id"], "caption": cap})
+            api(bot.token, "sendPhoto", {"chat_id": chat_id, "photo": s["default_file_id"], "caption": cap},
+                timeout=SEND_TIMEOUT)
             return
         except ApiError as e:
             if not e.bad_file:
                 raise
     res = api(bot.token, "sendPhoto", {"chat_id": chat_id, "caption": cap},
-              files={"photo": ("photo.jpg", data, "image/jpeg")}, timeout=60)
+              files={"photo": ("photo.jpg", data, "image/jpeg")}, timeout=max(60, SEND_TIMEOUT))
     fid = res["photo"][-1]["file_id"]
     update_settings(bot.username, default_file_id=fid, default_sha=sha)
     s.update(default_file_id=fid, default_sha=sha)
 
 
 def send_with_retry(bot: Bot, chat_id: int, not_member_retries: int = 0) -> bool:
-    """True if delivered. Deactivates private chats that blocked the bot.
-    Channels are never deactivated from a send error: Telegram briefly answers
-    "bot is not a member" right after promoting a bot, and removal always arrives
-    as a my_chat_member update anyway."""
+    """True if delivered (or possibly delivered). At most once: a request that
+    reached Telegram is never resent, because a timeout or dropped connection
+    after sending usually means Telegram posted it and only the reply was lost;
+    retrying there is what produced duplicate posts. Only errors before the
+    request was sent (DNS, connect) and explicit Telegram refusals (429, the
+    'not a member' window after promotion) are retried.
+    Deactivates private chats that blocked the bot. Channels are never
+    deactivated from a send error: removal always arrives as a my_chat_member
+    update."""
     for attempt in range(4 + not_member_retries):
         try:
             send_photo(bot, chat_id)
@@ -379,9 +387,13 @@ def send_with_retry(bot: Bot, chat_id: int, not_member_retries: int = 0) -> bool
             else:
                 log.error("@%s: send to %s failed: %s", bot.username, chat_id, e)
             return False
-        except (urllib.error.URLError, OSError) as e:
-            log.error("@%s: network error sending to %s: %s", bot.username, chat_id, e)
+        except urllib.error.URLError as e:  # failed before the request went out: safe to retry
+            log.error("@%s: couldn't reach Telegram for %s: %s", bot.username, chat_id, e.reason)
             time.sleep(min(2 ** attempt, 10))
+        except OSError as e:  # read timeout / reset after sending: outcome unknown, don't resend
+            log.warning("@%s: no response for %s after sending (%s); not resending to avoid a duplicate",
+                        bot.username, chat_id, e)
+            return True
     return False
 
 
@@ -770,6 +782,9 @@ def sync_bot(u: str, force: bool = False, commands: bool = False) -> str:
         status = f"invalid token: {e.desc}"
         update_settings(u, status=status, checked_at=now)
         return status
+    except OSError as e:  # Telegram slow/unreachable: keep the last status, try again next run
+        log.warning("@%s: Telegram unreachable during sync: %s", u, e)
+        return f"telegram unreachable: {e}"
     if me["username"].lower() != u:
         status = f"token belongs to @{me['username']}, not @{u}"
         update_settings(u, status=status, checked_at=now)
@@ -786,9 +801,17 @@ def sync_bot(u: str, force: bool = False, commands: bool = False) -> str:
     return status
 
 
+def _safe_sync(u: str, force: bool) -> str:
+    try:
+        return sync_bot(u, force)
+    except Exception as e:  # one bot must not stop the others (or the hourly planner)
+        log.exception("@%s: sync failed", u)
+        return f"error: {type(e).__name__}: {e}"
+
+
 def sync_all(force: bool = False) -> dict[str, str]:
     sec = bot_secrets(force=True)
-    res = {u: sync_bot(u, force) for u in sec}
+    res = {u: _safe_sync(u, force) for u in sec}
     for item in scan_all(bots, ProjectionExpression="username"):
         if item["username"] not in sec:
             res[item["username"]] = sync_bot(item["username"])  # -> token missing
@@ -796,6 +819,14 @@ def sync_all(force: bool = False) -> dict[str, str]:
 
 
 def ensure_admin_bot(force: bool = False) -> str:
+    try:
+        return _ensure_admin_bot(force)
+    except Exception as e:
+        log.exception("admin bot sync failed")
+        return f"error: {type(e).__name__}: {e}"
+
+
+def _ensure_admin_bot(force: bool = False) -> str:
     tok = admin_token(force=True)
     if not tok:
         return "admin token missing"

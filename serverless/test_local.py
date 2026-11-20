@@ -26,6 +26,7 @@ hooks = {}        # bot username -> webhook info (one per bot, like Telegram)
 deleted_msgs = []
 last_set = {}
 not_member = {}   # chat_id -> number of sends that fail with "not a member"
+slow_chats = {}   # chat_id -> seconds before Telegram replies to sendPhoto
 fid_n = [0]
 
 
@@ -92,6 +93,10 @@ class TG(BaseHTTPRequestHandler):
             return self.reply({"ok": True, "result": True})
         if method == "sendPhoto":
             cid = int(p["chat_id"])
+            if cid in slow_chats:  # Telegram posts it, but the reply arrives after the client gave up
+                photos.append((token, cid, time.time(), "file_id" if not upload else "upload", p.get("photo")))
+                time.sleep(slow_chats[cid])
+                return self.reply({"ok": True, "result": {"photo": [{"file_id": p.get("photo") or "x"}]}})
             if cid in not_member and not_member[cid] > 0:  # freshly promoted channel, Telegram not caught up
                 not_member[cid] -= 1
                 return self.reply({"ok": False, "error_code": 403,
@@ -122,7 +127,7 @@ os.environ.update({
     "SCHEDULER_ROLE_ARN": "arn:aws:iam::123456789012:role/sched",
     "BROADCAST_ARN": "arn:aws:lambda:eu-central-1:123456789012:function:posture-bot-broadcast",
     "DLQ_ARN": "arn:aws:sqs:eu-central-1:123456789012:dlq",
-    "WEBHOOK_URL": "https://bots.example/", "ADMIN_WEBHOOK_URL": "https://admin.example/",
+    "WEBHOOK_URL": "https://bots.example/", "ADMIN_WEBHOOK_URL": "https://admin.example/", "SEND_TIMEOUT": "1",
 })
 
 from moto import mock_aws  # noqa: E402
@@ -380,8 +385,26 @@ with mock_aws():
     assert app.send_with_retry(app.get_bot("bot_two"), -2003) is False and subs_of("bot_two")[-2003] == 1
     hook("T2", {"update_id": 9003, "my_chat_member": {"chat": ch3, "new_chat_member": {"status": "left"}}})
     assert subs_of("bot_two")[-2003] == 0
+    # Telegram posts but replies after the client timeout: exactly one post, never resent
+    slow_chats[-2004] = 2.5
+    n = len(pics("T2", -2004))
+    assert app.send_with_retry(app.get_bot("bot_two"), -2004) is True
+    time.sleep(3)
+    assert len(pics("T2", -2004)) == n + 1, pics("T2", -2004)
+    # Telegram unreachable during the hourly sync: planner survives, other bots still synced
+    real_api, calls_before = app.api, len(calls)
+    def flaky(token, method, *a, **k):
+        if token == "T2" and method == "getMe":
+            raise TimeoutError("The read operation timed out")
+        return real_api(token, method, *a, **k)
+    app.api = flaky
+    r = app.planner({}, Ctx())
+    app.api = real_api
+    assert r["bots"]["bot_two"].startswith("telegram unreachable") and r["bots"]["bot_one"] == "ok", r
+    assert app.settings("bot_two")["status"] == "ok"  # last known status kept
     ok("/bots lists status + image; /test sends via that bot; /stats for bot admins; channels subscribe per bot; "
-       "first channel post retried while Telegram reports 'not a member'; only membership updates deactivate channels")
+       "first channel post retried while Telegram reports 'not a member'; only membership updates deactivate channels; "
+       "slow Telegram reply -> posted once, never resent; Telegram timeout during sync doesn't crash the planner")
 
     # ---- 11. hourly planner keeps webhooks; stale secret (403) re-registered
     hooks.pop("Bot_Two")
