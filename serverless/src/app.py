@@ -239,6 +239,26 @@ def bot_secrets(force: bool = False) -> dict[str, dict]:
     return cached("bots", _fetch_bots, force)
 
 
+# Each SecureString read is one KMS Decrypt; hourly paths that run in cold containers
+# use the two helpers below to avoid decrypting what they don't need (KMS free tier).
+def bot_names() -> list[str]:
+    """Usernames of bots that have a token, without decrypting anything."""
+    names = set()
+    for page in ssm.get_paginator("get_parameters_by_path").paginate(
+            Path=BOTS_PATH, Recursive=True, WithDecryption=False):
+        for p in page["Parameters"]:
+            parts = p["Name"][len(BOTS_PATH) + 1:].split("/")
+            if len(parts) == 2 and parts[1] == "token":
+                names.add(parts[0].lower())
+    return sorted(names)
+
+
+def sending_bot(u: str) -> Bot | None:
+    """Fresh token only (one decrypt), for broadcasting. Admins are left empty."""
+    tok = param(f"{BOTS_PATH}/{norm(u)}/token")
+    return Bot(norm(u), tok, set()) if tok else None
+
+
 def norm(u: str) -> str:
     return u.strip().lstrip("@").lower()
 
@@ -768,10 +788,11 @@ def set_commands(token: str, admins: set[int]) -> None:
             pass  # admin hasn't started the bot yet
 
 
-def sync_bot(u: str, force: bool = False, commands: bool = False) -> str:
-    """Validate a bot's token, make sure its webhook is ours, record status in DynamoDB."""
+def sync_bot(u: str, force: bool = False, commands: bool = False, sec: dict[str, dict] | None = None) -> str:
+    """Validate a bot's token, make sure its webhook is ours, record status in DynamoDB.
+    sec: secrets the caller just loaded from SSM; otherwise they are reloaded."""
     u = norm(u)
-    b = bot_secrets(force=True).get(u)
+    b = (sec if sec is not None else bot_secrets(force=True)).get(u)
     now = int(time.time())
     if not b:
         update_settings(u, create=False, status="token missing", checked_at=now)
@@ -801,9 +822,9 @@ def sync_bot(u: str, force: bool = False, commands: bool = False) -> str:
     return status
 
 
-def _safe_sync(u: str, force: bool) -> str:
+def _safe_sync(u: str, force: bool, sec: dict[str, dict]) -> str:
     try:
-        return sync_bot(u, force)
+        return sync_bot(u, force, sec=sec)
     except Exception as e:  # one bot must not stop the others (or the hourly planner)
         log.exception("@%s: sync failed", u)
         return f"error: {type(e).__name__}: {e}"
@@ -811,10 +832,10 @@ def _safe_sync(u: str, force: bool) -> str:
 
 def sync_all(force: bool = False) -> dict[str, str]:
     sec = bot_secrets(force=True)
-    res = {u: _safe_sync(u, force) for u in sec}
+    res = {u: _safe_sync(u, force, sec) for u in sec}
     for item in scan_all(bots, ProjectionExpression="username"):
         if item["username"] not in sec:
-            res[item["username"]] = sync_bot(item["username"])  # -> token missing
+            res[item["username"]] = sync_bot(item["username"], sec=sec)  # -> token missing
     return res
 
 
@@ -1013,7 +1034,7 @@ def broadcast(event, context):
         return {"skipped": "stale"}
     if "bot" not in event:  # fired by the schedule: one invocation per enabled bot
         fanned = []
-        for u in sorted(bot_secrets(force=True)):
+        for u in bot_names():
             if settings(u).get("enabled", True) is False:
                 continue
             _invoke({"slot": slot, "at": due, "bot": u})
@@ -1021,7 +1042,7 @@ def broadcast(event, context):
         log.info("slot %d (%s): fanned out to %s", slot, fmt(t), fanned)
         return {"bots": fanned}
 
-    bot = get_bot(event["bot"], force=True)
+    bot = sending_bot(event["bot"])
     if not bot or not bot.enabled:
         return {"skipped": "no such bot or paused"}
     u = bot.username
